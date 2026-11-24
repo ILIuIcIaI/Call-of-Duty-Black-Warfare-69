@@ -4,6 +4,26 @@ All notable changes to this project are listed here. The format follows [Keep a 
 
 ## [Unreleased]
 
+## [0.8.1] - 2026-11-24
+
+Multiplayer, taken apart and put together again so that it works every time. Every computer needs this version: the lobby says so if an older one is on the network.
+
+### Changed
+
+- Every game now talks only to the server on its own computer (the Windows version has it built in, `start.bat` runs it with Node.js), and the servers find each other and connect among themselves. One of them holds the room; the others pass on what their players say and hear.
+- Two computers connect over TCP where that gets through, and over UDP where it doesn't. Both keep sending to each other, and a firewall lets in the answers to its own computer's packets: so two copies of the game get together even when Windows Firewall lets nothing in on either computer, whatever anybody answered when Windows asked about the network. Lost, late or doubled packets are sent again and put back in order; only positions, of which a new one comes 20 times a second, may get lost on the way.
+- Clicking MULTIPLAYER always ends in a lobby: the room of the network if there is one, otherwise a room of your own, which the others then find.
+- Two rooms that find each other (two people clicked at the same moment) become one by themselves: the younger moves into the older, and nobody's game has to connect anew for it.
+- When the computer with the room goes away, the others are together in a new room within seconds (at once when it is closed normally). A match that was running ends, and everybody is back in the lobby.
+- The firewall button (FREIGEBEN) is only about browsers now: it sits next to the address for browsers on other computers, on the computer whose firewall keeps them out. Copies of the game don't need it.
+- The browser version opened straight from the disk asks under MULTIPLAYER for the address another computer's lobby shows and goes there, instead of only saying that it can't play without a server.
+- The lobby says what to try when two computers don't find each other at all (a guest Wi-Fi keeps devices apart: another Wi-Fi, a phone's hotspot or a cable helps).
+
+### Fixed
+
+- Searching for a room no longer ends back in the menu with an error. That happened when a room was seen on another computer but couldn't be reached there (its firewall kept others out): after a few tries the search gave up instead of opening a room.
+- A room on a computer whose firewall lets nobody in no longer leaves the others in front of a warning they can't do anything about. Clicking FREIGEBEN on that computer was the only way out, and it didn't always help: the others now connect anyway.
+
 ## [0.8.0] - 2026-11-15
 
 ### Added
@@ -340,6 +360,7 @@ The first release.
 - Main menu, pause menu, settings and controls overview (in German).
 - HUD with minimap, score bar, kill feed, ammo counter and hit markers.
 
+[0.8.1]: https://github.com/ILIuIcIaI/Call-of-Duty-Black-Warfare-69/releases/tag/v0.8.1
 [0.8.0]: https://github.com/ILIuIcIaI/Call-of-Duty-Black-Warfare-69/releases/tag/v0.8.0
 [0.7.0]: https://github.com/ILIuIcIaI/Call-of-Duty-Black-Warfare-69/releases/tag/v0.7.0
 [0.6.0]: https://github.com/ILIuIcIaI/Call-of-Duty-Black-Warfare-69/releases/tag/v0.6.0

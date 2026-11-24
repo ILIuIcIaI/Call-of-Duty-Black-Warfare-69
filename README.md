@@ -8,7 +8,7 @@ Apart from that one map file, the game has no model, texture or audio files: eve
 
 ![Search and Destroy on Qanat: out of the round, you watch a teammate through their own sights as they fire at a defender on site B](docs/screenshots/sd-watch.jpg)
 
-**Current version: [0.8.0](CHANGELOG.md).** Download it from the [releases page](https://github.com/ILIuIcIaI/Call-of-Duty-Black-Warfare-69/releases): a Windows program, or a browser version you open straight from the disk. See [Getting started](#getting-started).
+**Current version: [0.8.1](CHANGELOG.md).** Download it from the [releases page](https://github.com/ILIuIcIaI/Call-of-Duty-Black-Warfare-69/releases): a Windows program, or a browser version you open straight from the disk. See [Getting started](#getting-started).
 
 ## Features
 
@@ -360,9 +360,9 @@ Low-resolution textures painted in code, in the spirit of late-'90s PC shooters,
 
 There are two downloads on the [releases page](https://github.com/ILIuIcIaI/Call-of-Duty-Black-Warfare-69/releases). Neither needs anything installed, Node.js included.
 
-**Windows version** (`Black-Warfare-69-0.8.0-Windows.zip`): extract it and double-click `Black Warfare 69.exe`. The game is a program of its own, with its own window, `F11` for full screen, **BEENDEN** in the menu to quit, and the multiplayer server built in. On laptops with two graphics chips it uses the stronger one. The download is about 140 MB because it brings its own browser engine and Node.js along ([Electron](https://www.electronjs.org/)). Windows may warn the first time about an app from an unknown publisher: click "More info", then "Run anyway".
+**Windows version** (`Black-Warfare-69-0.8.1-Windows.zip`): extract it and double-click `Black Warfare 69.exe`. The game is a program of its own, with its own window, `F11` for full screen, **BEENDEN** in the menu to quit, and the multiplayer server built in. On laptops with two graphics chips it uses the stronger one. The download is about 140 MB because it brings its own browser engine and Node.js along ([Electron](https://www.electronjs.org/)). Windows may warn the first time about an app from an unknown publisher: click "More info", then "Run anyway".
 
-**Browser version** (`Black-Warfare-69-0.8.0-Browser.zip`, about 1 MB): extract it and double-click `index.html`. The game runs straight from the disk in Chrome, Edge or Firefox, alone against bots, with no server and no internet connection. For multiplayer the browser needs the game's server: open the address that the lobby of a computer running the Windows version shows, or run `start.bat` in the folder (that one needs [Node.js](https://nodejs.org/)).
+**Browser version** (`Black-Warfare-69-0.8.1-Browser.zip`, about 1 MB): extract it and double-click `index.html`. The game runs straight from the disk in Chrome, Edge or Firefox, alone against bots, with no server and no internet connection. For multiplayer the browser needs the game's server: click **MULTIPLAYER** and type the address that the lobby of a computer running the Windows version shows (or open that address in the browser), or run `start.bat` in the folder (that one needs [Node.js](https://nodejs.org/)).
 
 Any browser needs WebGL 2. Chrome or Edge is recommended. On a very weak computer the game picks the Toaster level by itself; in a browser, hardware acceleration has to be on.
 
@@ -400,18 +400,19 @@ If you die in Warzone you can watch the others or go back to the lobby. In every
 
 Good to know:
 
-- The first time, Windows asks whether Black Warfare 69 (or Node.js, with `start.bat`) may use the network. Allow it, also for public networks if the dialog offers that. If the firewall still keeps others out, the lobby tells you and offers a **FREIGEBEN** button: one click, Windows asks once, and the rule only covers devices in your own network.
-- As long as one computer lets others in, you end up together: a room nobody can get into gives way to one that works. The computers keep looking for each other while you wait, even if your router drops the usual network announcements between devices.
-- If a computer doesn't find the room, open the address shown in the lobby in its browser. That computer doesn't need to install anything.
-- The room lives on the computer that opened it. If that one goes away, everybody else looks for a new room.
+- Every game talks to the server on its own computer, and the servers connect among themselves: over TCP where the firewalls let that through, otherwise over UDP. Both computers keep sending to each other, and a firewall lets in the answers to its own computer's packets, so two copies of the game get together even when Windows Firewall lets nothing in on either side. The computers keep looking for each other while you wait, even if your router drops the usual network announcements between devices.
+- The first time, Windows may ask whether Black Warfare 69 (or Node.js, with `start.bat`) may use the network. For copies of the game it doesn't matter what you answer. Browsers on other computers need a yes, though: the lobby shows the address for them, and if the firewall keeps them out, a **FREIGEBEN** button next to it (one click, Windows asks once, and the rule only covers devices in your own network).
+- If two of you click **MULTIPLAYER** at the same moment, each gets a room for a moment; the two rooms find each other and become one by themselves.
+- If a computer doesn't find the room, open the address shown in the lobby in its browser (in the browser version: click **MULTIPLAYER** and type it in). That computer doesn't need to install anything.
+- The room lives on one of the computers. If that one goes away, the others are together in a new room within seconds, at once when it is closed normally; a match that was running ends.
 - Bots run in one player's game: the first computer that runs it smoothly. A slow computer is spared that, and if it takes too long to load a match it simply comes in later.
 - The computers have to be able to reach each other. Guest networks and some public networks keep their devices apart on purpose, and no game can get past that. A different network, a phone's hotspot or a cable between the computers will do.
 - Everybody needs the same version of the game. The lobby says so if another version is on the network.
 - Movement stays smooth on a shaky Wi-Fi too: every position goes out 20 times a second with the time it was true, and the others play it back a fraction of a second behind, at the pace it really happened. If a message is late, the body keeps moving for a moment instead of freezing. The scoreboard shows everyone's ping.
 
-| When your own firewall keeps others out | When another computer lets nobody in |
+| The address for browsers, with the firewall button next to it | The browser version, opened straight from the disk |
 |---|---|
-| ![The lobby with a warning about the Windows firewall and a button to allow the game through](docs/screenshots/multiplayer-firewall.jpg) | ![The lobby with a note that a room on another computer can't be reached](docs/screenshots/multiplayer-blocked.jpg) |
+| ![The lobby with the address for browsers on other computers and the FREIGEBEN button next to it](docs/screenshots/multiplayer-browser.jpg) | ![The multiplayer screen of the browser version asking for the address another computer's lobby shows](docs/screenshots/multiplayer-address.jpg) |
 
 ## Controls
 

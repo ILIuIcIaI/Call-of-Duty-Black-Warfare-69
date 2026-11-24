@@ -65,7 +65,8 @@ async function main() {
     'no installation and no internet connection needed.', '',
     'Multiplayer in the local network needs the game\'s server. Easiest is the Windows version, which has it built in.',
     'Here, start.bat runs the same server if Node.js is installed (https://nodejs.org).',
-    'Joining someone else\'s game works without anything: open the address their lobby shows in your browser.', '',
+    'Joining someone else\'s game works without anything: click MULTIPLAYER here and type the address their lobby shows',
+    '(or open that address in your browser).', '',
     'https://github.com/ILIuIcIaI/Call-of-Duty-Black-Warfare-69', '',
   ].join('\r\n'));
 
@@ -94,7 +95,8 @@ async function main() {
     `${NAME} ${V}, Windows version`, '',
     `Start: double-click "${NAME}.exe". Nothing to install. F11 switches to full screen.`,
     'Windows may warn about an app from an unknown publisher the first time: "More info", then "Run anyway".',
-    'For multiplayer Windows asks once whether the game may use the network: allow it for private networks.', '',
+    'For multiplayer Windows may ask once whether the game may use the network. Copies of this program find each other',
+    'either way; to let browsers of other computers in as well, allow it (the lobby also has a button for that).', '',
     'Others in the same network can join with this program or with any browser: the lobby shows the address.',
     `Settings are kept in %APPDATA%\\${NAME}.`, '',
     'https://github.com/ILIuIcIaI/Call-of-Duty-Black-Warfare-69', '',
