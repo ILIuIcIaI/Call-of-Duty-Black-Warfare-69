@@ -24,14 +24,6 @@ const service = new Service(PORT);
 function handle(req, res) {
   let p;
   try { p = decodeURIComponent(req.url.split('?')[0]); } catch (e) { res.writeHead(400); return res.end(); }
-  if (p === '/mp/find') {
-    // (only the game itself may ask: this opens the server to the network)
-    const site = req.headers['sec-fetch-site'];
-    if (site && site !== 'same-origin') { res.writeHead(403); return res.end(); }
-    res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
-    service.find().then((r) => res.end(JSON.stringify(r)), () => res.end('{"error":true}'));
-    return;
-  }
   if (p === '/mp/firewall') {
     // (only the game itself, and only for whoever sits at this very computer)
     const here = /^(::ffff:)?127\.|^::1$/.test(String(req.socket.remoteAddress)) && /^(localhost|127\.0\.0\.1)(:\d+)?$/.test(String(req.headers.host));
@@ -69,8 +61,11 @@ function serveFile(req, res, fp) {
     });
   });
 }
-const upgrade = (req, sock) => {
-  if (req.url.split('?')[0] === '/mp') service.accept(req, sock);
+// /mp: a game (a browser, the app's window) joins in. /mp/link: another computer's server, on its way to the room here.
+const upgrade = (req, sock, head) => {
+  const p = req.url.split('?')[0];
+  if (p === '/mp') service.accept(req, sock);
+  else if (p === '/mp/link') service.acceptLink(req, sock, head);
   else sock.destroy();
 };
 
@@ -148,5 +143,11 @@ function serve(port = PORT) {
   });
 }
 
-if (require.main === module) start(PORT);
-module.exports = { serve };
+// closing: whoever plays with this computer hears it at once instead of after a few seconds
+function shutdown() { try { service.shutdown(); } catch (e) { /* closing anyway */ } }
+
+if (require.main === module) {
+  start(PORT);
+  for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP', 'SIGBREAK']) process.on(sig, () => { shutdown(); setTimeout(() => process.exit(0), 150); });
+}
+module.exports = { serve, shutdown };

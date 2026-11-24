@@ -17,6 +17,7 @@ export class Lobby {
   ask() {
     const g = this.game, S = g.settings;
     this.open = true;
+    if (location.protocol === 'file:') { this.askAddress(); return; }
     this.el.innerHTML = `<div class="menu-bg"></div><div class="menu-inner mp">
       <div class="logo">BLACK WARFARE <b>69</b><small>MULTIPLAYER IM LOKALEN NETZWERK</small></div>
       <div class="mp-name">
@@ -41,6 +42,34 @@ export class Lobby {
     this.el.querySelector('#mp-back').addEventListener('click', () => { g.menu.sfx(); this.close(); g.menu.show('play'); });
   }
 
+  // ---- opened straight from the disk there is no server here: the game comes from a computer that has one
+  askAddress() {
+    const g = this.game, S = g.settings;
+    this.el.innerHTML = `<div class="menu-bg"></div><div class="menu-inner mp">
+      <div class="logo">BLACK WARFARE <b>69</b><small>MULTIPLAYER IM LOKALEN NETZWERK</small></div>
+      <div class="mp-name">
+        <div class="section-title">MITSPIELEN ÜBER EINEN ANDEREN PC</div>
+        <div class="hint">So direkt von der Festplatte geöffnet hat der Browser keinen Spielserver. Einer von euch startet die Windows-Version (oder start.bat) und drückt dort auf MULTIPLAYER. Seine Lobby zeigt eine Adresse wie <b>192.168.0.23:8069</b>. Die gibst du hier ein, dann kommt das Spiel von dort und du landest im selben Raum.</div>
+        <input id="mp-addr" style="margin-top:14px" maxlength="64" placeholder="Adresse, z. B. 192.168.0.23:8069" value="${esc(S.mpAddr || '')}" autocomplete="off" spellcheck="false">
+        <div class="mp-row"><button class="btn" id="mp-open">VERBINDEN</button><button class="btn ghost" id="mp-back">ZURÜCK</button></div>
+        <div class="mp-err" id="mp-err"></div>
+      </div></div>`;
+    const input = this.el.querySelector('#mp-addr'), go = () => {
+      const a = input.value.trim().replace(/^https?:\/\//i, '').replace(/\/.*$/, '');
+      const m = /^([a-z0-9.-]+)(?::(\d{1,5}))?$/i.exec(a);
+      // (the browser's own reading of it: 192.168.0.256 or port 99999 are no address either)
+      let url = null;
+      try { if (m && (!m[2] || +m[2] <= 65535)) url = new URL('http://' + m[1] + ':' + (m[2] || '8069') + '/?mp=1').href; } catch (e) { url = null; }
+      if (!url) { input.focus(); this.el.querySelector('#mp-err').textContent = 'Das sieht nicht nach einer Adresse aus. Sie steht in der Lobby des anderen PCs, z. B. 192.168.0.23:8069.'; return; }
+      S.mpAddr = a; g.saveSettings();
+      location.href = url;
+    };
+    input.focus();
+    input.addEventListener('keydown', (e) => { e.stopPropagation(); if (e.key === 'Enter') go(); });
+    this.el.querySelector('#mp-open').addEventListener('click', () => { g.menu.sfx(); go(); });
+    this.el.querySelector('#mp-back').addEventListener('click', () => { g.menu.sfx(); this.close(); g.menu.show('play'); });
+  }
+
   close() { this.open = false; clearInterval(this.tick); this.tick = null; if (this.game.net) this.game.net.onChange = null; }
 
   // ---- whatever the state is right now
@@ -51,8 +80,9 @@ export class Lobby {
     if (net.status === 'match') { clearInterval(this.tick); this.tick = null; return; }
     if (g.match && g.state !== 'menu') return; // (the end screen is still up)
     if (net.status === 'search') {
+      // (no room in the network: in a moment this computer opens one, and the others find it)
       this.el.innerHTML = `<div class="menu-bg"></div><div class="menu-inner mp"><div class="logo">BLACK WARFARE <b>69</b><small>MULTIPLAYER</small></div>
-        <div class="mp-search"><div class="mp-dots"></div>SUCHE RAUM IM NETZWERK</div><div class="mp-row"><button class="btn ghost" id="mp-cancel">ABBRECHEN</button></div></div>`;
+        <div class="mp-search"><div class="mp-dots"></div>SUCHE RAUM IM NETZWERK</div>${net.searchNote ? `<div class="hint">${esc(net.searchNote)}</div>` : ''}<div class="mp-row"><button class="btn ghost" id="mp-cancel">ABBRECHEN</button></div></div>`;
       this.el.querySelector('#mp-cancel').addEventListener('click', () => { g.menu.sfx(); net.leave(); this.ask(); });
       return;
     }
@@ -72,9 +102,9 @@ export class Lobby {
       ${this.lastBoardHtml()}
       <div class="mp-grid">
         <div class="mp-col"><div class="section-title">IM RAUM</div><div class="mp-list">${names}</div>
-          <div class="hint">${L.players.length < 2 ? 'Noch bist du allein. Wer im selben Netzwerk auf MULTIPLAYER drückt, landet automatisch hier.' : 'Alle stimmen ab, niemand hat das Sagen.'}</div>
+          <div class="hint">${L.players.length < 2 ? 'Noch bist du allein. Wer im selben Netzwerk auf MULTIPLAYER drückt, landet automatisch hier. Findet ihr euch nicht, trennt vielleicht das WLAN die Geräte voneinander, wie oft im Gast-WLAN: Dann hilft ein anderes WLAN, ein Handy-Hotspot oder ein Kabel.' : 'Alle stimmen ab, niemand hat das Sagen.'}</div>
           ${notes}
-          ${(L.addr || []).length ? `<div class="hint">Findet dich jemand nicht? Im Browser geht auch ${L.addr.map((a) => `<b>http://${esc(a)}</b>`).join(' oder ')}${L.players.length < 2 && !notes ? '. Klappt auch das nicht, trennt das WLAN die Geräte voneinander, wie oft im Gast-WLAN. Dann hilft ein anderes WLAN, ein Handy-Hotspot oder ein Kabel.' : ''}</div>` : ''}
+          ${this.browserHint(L)}
           <div class="mp-row"><button class="btn ghost" id="mp-leave">RAUM VERLASSEN</button></div></div>
         <div class="mp-col wide" id="mp-vote">${this.votePanel(L, you)}</div>
         <div class="mp-col"><div class="section-title">CHAT</div><div class="mp-chatlog" id="mp-log">${net.chat.slice(-60).map((m) => (m.from ? `<div><b>${esc(m.from)}</b> ${esc(m.text)}</div>` : `<div class="sys">${esc(m.text)}</div>`)).join('')}</div>
@@ -98,19 +128,26 @@ export class Lobby {
     this.ticks();
   }
 
-  // ---- what stands between the others and this room
+  // ---- what stands between this computer and the others
   notes(L) {
-    const net = this.game.net;
     let out = '';
-    // (the firewall of the computer the room is on, and only whoever sits there can do something about it)
-    if (L.fw === 'blocked' && net.own && net.onThisPc) {
-      out += this.fwState === 'busy' ? '<div class="mp-warn">Windows fragt gerade nach. Bitte dort bestätigen.</div>'
-        : this.fwState === 'failed' ? '<div class="mp-warn">Das hat nicht geklappt. Von Hand: Windows-Sicherheit, Firewall- &amp; Netzwerkschutz, Zugriff von Apps durch die Firewall zulassen, dort Black Warfare 69 (oder Node.js, wenn du start.bat benutzt) für Privat und Öffentlich ankreuzen.<button class="btn" id="mp-fw">NOCHMAL</button></div>'
-          : '<div class="mp-warn">Andere PCs kommen vermutlich nicht in diesen Raum: Die Windows-Firewall lässt das Spiel nicht durch.<button class="btn" id="mp-fw">FREIGEBEN</button><small>Gilt nur für Geräte in deinem Netzwerk. Windows fragt einmal nach.</small></div>';
-    }
-    for (const ip of L.blocked || []) out += `<div class="mp-warn">Auf <b>${esc(ip)}</b> läuft auch ein Raum, aber dieser PC lässt niemanden hinein. Klickt dort auf FREIGEBEN, dann seid ihr automatisch zusammen.</div>`;
+    for (const ip of L.blocked || []) out += `<div class="mp-warn">Auf <b>${esc(ip)}</b> läuft noch ein Raum, aber dieser PC bekommt keine Verbindung dorthin. Seid ihr im selben Netzwerk? Gast-WLANs und manche Router trennen die Geräte voneinander, dann hilft ein anderes WLAN, ein Handy-Hotspot oder ein Kabel.</div>`;
     for (const ip of L.foreign || []) out += `<div class="mp-warn">Auf <b>${esc(ip)}</b> läuft eine andere Spielversion. Alle brauchen dieselbe Version.</div>`;
     return out;
+  }
+
+  // ---- in a browser, without the Windows version: this computer's address, and its firewall that has to let that in
+  // (only browsers need the firewall's yes: the games' own servers get through to each other anyway)
+  browserHint(L) {
+    const net = this.game.net, addr = L.addr || [];
+    if (!addr.length) return '';
+    let fw = '';
+    if (L.fw === 'blocked' && net.onThisPc) {
+      fw = this.fwState === 'busy' ? ' <span class="mp-fwnote">Windows fragt gerade nach. Bitte dort bestätigen.</span>'
+        : this.fwState === 'failed' ? ' <span class="mp-fwnote">Das hat nicht geklappt. Von Hand: Windows-Sicherheit, Firewall- &amp; Netzwerkschutz, „Zugriff von Apps durch die Firewall zulassen“, dort Black Warfare 69 (bei start.bat Node.js) für Privat und Öffentlich ankreuzen.</span> <button class="btn small" id="mp-fw">NOCHMAL</button>'
+          : ' Dafür muss die Windows-Firewall dieses PCs den Browser hereinlassen. <button class="btn small" id="mp-fw">FREIGEBEN</button>';
+    }
+    return `<div class="hint">Mitspielen geht auch ohne Windows-Version, im Browser: ${addr.map((a) => `<b>http://${esc(a)}</b>`).join(' oder ')}.${fw}</div>`;
   }
 
   async openFirewall() {

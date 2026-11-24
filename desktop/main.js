@@ -18,6 +18,9 @@ app.commandLine.appendSwitch('disable-background-timer-throttling');
 app.commandLine.appendSwitch('disable-renderer-backgrounding');
 app.commandLine.appendSwitch('disable-backgrounding-occluded-windows');
 
+// (tests: settings and everything else the program keeps go to a folder of their own, never the player's)
+if (process.env.BW69_USER_DATA) app.setPath('userData', process.env.BW69_USER_DATA);
+
 // started twice: the window that is there already comes to the front
 if (!app.requestSingleInstanceLock()) app.quit();
 let win = null;
@@ -57,3 +60,5 @@ app.whenReady().then(async () => {
 
 ipcMain.on('quit', () => app.quit());
 app.on('window-all-closed', () => app.quit());
+// (the others in the room hear at once that this computer is gone)
+app.on('before-quit', () => { try { require('../server.js').shutdown(); } catch (e) { /* closing anyway */ } });

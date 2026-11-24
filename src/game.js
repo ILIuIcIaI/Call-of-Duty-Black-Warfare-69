@@ -180,7 +180,11 @@ export class Game {
     if (this.dev && this.params.has('mp')) { this.loadMenuMap(this.settings.match.map); this.menu.show('play'); }
     else if (this.dev && this.params.has('br')) this.startMatch({ mode: 'br', map: 'island', bots: +(this.params.get('bots') ?? 19), difficulty: this.settings.match.difficulty });
     else if (this.dev) this.startMatch({ ...this.settings.match, mode: this.params.get('mode') || this.settings.match.mode, map: this.params.get('map') || this.settings.match.map, bots: +(this.params.get('bots') ?? this.settings.match.bots), size: +(this.params.get('size') ?? 5) });
-    else { this.loadMenuMap(this.settings.match.map); this.menu.show('play'); }
+    else {
+      this.loadMenuMap(this.settings.match.map); this.menu.show('play');
+      // (a browser sent here from a game opened straight from the disk: straight on to the multiplayer)
+      if (this.params.has('mp')) this.lobby.ask();
+    }
   }
 
   loadMenuMap(id) {

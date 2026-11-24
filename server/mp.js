@@ -1,9 +1,16 @@
 // =============================================================================
-// Multiplayer in the local network. No dependencies, no master server:
-//   - whoever looks first finds nothing and opens the room himself, everyone after that finds it (UDP)
-//   - the room lives here, in the server of whoever opened it: who is in it, the votes, the chat, the score
-//   - the game itself runs in the browsers: everybody moves himself, the bots run with one of the players,
-//     and the room passes on what the others have to know. A hit goes to whoever owns the one that was hit.
+// Multiplayer in the local network. No dependencies, no master server.
+//   - Every game talks only to the server on its own computer (built into the Windows app; start.bat runs it with
+//     Node.js; a browser on another computer talks to the server its page came from). The servers find each other
+//     over UDP and connect among themselves.
+//   - The room lives in one of them: who is in it, the votes, the chat, the score. The others pass on what their
+//     players say and hear. Whoever looks first finds nothing and holds the room; two rooms that find each other
+//     become one, the younger gives way to the older.
+//   - Between two servers it is TCP where that gets through, UDP otherwise. A firewall lets in the answers to what its
+//     own computer sent, and these servers keep sending to each other all the time: so the UDP way works even where
+//     both firewalls let nobody in, whatever anybody answered when Windows asked.
+//   - The game itself runs in the browsers: everybody moves himself, the bots run with one of the players, and a hit
+//     goes to whoever owns the one that was hit.
 // =============================================================================
 const dgram = require('dgram');
 const crypto = require('crypto');
@@ -11,10 +18,25 @@ const os = require('os');
 const net = require('net');
 const firewall = require('./firewall.js');
 
-const VERSION = 6;
-const UDP_PORT = 48069, GROUP = '239.69.0.69';
-const LOOK_MS = 900, BEACON_MS = 1000;
-const REACH_MS = 1500, RETRY_MS = 3000, SWEEP_TICKS = 6, FIREWALL_TICKS = 15;
+const VERSION = 7;
+// (tests: several servers on one computer, each with a UDP port of its own on 127.0.0.1, sending to the others' ports;
+// a firewall that lets in only the answers to what went out and no TCP at all; lost, late and doubled packets)
+const TEST = !!process.env.BW69_TEST_NET;
+const UDP_PORT = +process.env.BW69_UDP_PORT || 48069;
+const TEST_PEERS = String(process.env.BW69_UDP_PEERS || '').split(',').map(Number).filter((p) => p > 0);
+const TEST_FW = !!process.env.BW69_TEST_FW, NO_TCP = !!process.env.BW69_NO_TCP_LINK;
+const TEST_LOSS = +process.env.BW69_TEST_LOSS || 0, TEST_DUP = +process.env.BW69_TEST_DUP || 0, TEST_JITTER = +process.env.BW69_TEST_JITTER || 0;
+const GROUP = '239.69.0.69';
+// a search listens this long at most, and a bit once it has heard of a room; then it joins the oldest room it gets
+// into, or opens one
+const LOOK_MS = 1800, SETTLE_MS = 500, BEACON_MS = 1000, SWEEP_EVERY = 2, PEER_MS = 5000, RETRY_MS = 3000;
+// links between two servers: TCP first, UDP a moment later (or at once where TCP says no); a link that hears nothing
+// for DEAD_MS is gone. A firewall forgets an answer's way back after a while (FLOW_MS, the test one)
+const LINK_MS = 4000, UDP_AFTER_MS = 250, HELLO_MS = 150, IDLE_MS = 1000, DEAD_MS = 6000, FLOW_MS = 60000;
+// UDP: messages go in pieces of CHUNK characters, PACKET at most to one packet, WINDOW pieces on their way at once
+// (sizes as they go out: a piece of JSON grows when it is written into the packet's JSON, and the acks come along; 1472 bytes fit
+// a packet on any Ethernet or Wi-Fi without being cut up). A piece sent GIVE_UP times without an answer: that link is broken.
+const CHUNK = 600, PACKET = 1200, WINDOW = 256, GIVE_UP = 40, MAX_LINKS = 32, MAX_PORTS = 24, BARE_MS = 5000;
 // network cards that aren't the way to the others: virtual machines, VPNs, Bluetooth and the like
 const VIRTUAL = /v-?ethernet|virtual|vmware|vmnet|vbox|hyper-?v|wsl|docker|virbr|^br-|bridge|loopback|bluetooth|tailscale|zerotier|hamachi|radmin|wireguard|nordlynx|vpn|^tap|^tun|^utun|^wg\d|awdl|llw|lan-verbindung\s*\*|local area connection\s*\*/i;
 const VOTE_MS = 20000, COUNTDOWN_MS = 8000, LOAD_MS = 20000, SMOOTH_FPS = 40, FULL_LINE = 262144;
@@ -45,9 +67,10 @@ function pickWeapon() {
 // ---------------------------------------------------------------------------
 // WebSocket, as much of it as this needs: text frames, ping, close
 // ---------------------------------------------------------------------------
+// (raw: the text as it came, for the links between two servers; otherwise the message read from it)
 class Socket {
-  constructor(sock) {
-    this.sock = sock; this.buf = Buffer.alloc(0); this.closed = false; this.onmessage = null; this.onclose = null;
+  constructor(sock, raw = false) {
+    this.sock = sock; this.raw = raw; this.buf = Buffer.alloc(0); this.closed = false; this.onmessage = null; this.onclose = null;
     sock.setNoDelay(true);
     sock.on('data', (d) => this.feed(d));
     sock.on('close', () => this.gone());
@@ -76,7 +99,7 @@ class Socket {
       const op = b[0] & 0x0f, masked = b[1] & 0x80;
       let n = b[1] & 0x7f, at = 2;
       if (n === 126) { if (b.length < 4) return; n = b.readUInt16BE(2); at = 4; } else if (n === 127) { if (b.length < 10) return; n = Number(b.readBigUInt64BE(2)); at = 10; }
-      if (n > 1 << 20) return this.close(); // nothing in here is that long
+      if (n > (this.raw ? 8 << 20 : 1 << 20)) return this.close(); // nothing in here is that long (a link carries what a game sent, and a little more)
       if (b.length < at + (masked ? 4 : 0) + n) return;
       let data;
       if (masked) { const m = b.subarray(at, at + 4); at += 4; data = Buffer.from(b.subarray(at, at + n)); for (let i = 0; i < n; i++) data[i] ^= m[i & 3]; } else data = b.subarray(at, at + n);
@@ -84,19 +107,23 @@ class Socket {
       if (op === 0x8) return this.close();
       if (op === 0x9) { this.frame(0xa, data); continue; }
       if (op !== 0x1) continue;
+      if (this.raw) { if (this.onmessage) this.onmessage(data.toString()); if (this.closed) return; continue; }
       let msg = null;
       try { msg = JSON.parse(data.toString()); } catch (e) { continue; }
       if (msg && this.onmessage) this.onmessage(msg);
     }
   }
 }
-// A page from this computer or this network. Any other website could otherwise talk to the room through the browser of whoever plays.
+// The game's own page: a game only ever talks to the server its page came from, so the origin is this server, under a name or
+// address of this computer or this network. Any other website (on another port, another computer of the network, or one whose
+// name was made to point here: that is a dotted public name) could otherwise talk to the room through the browser of whoever plays.
 function fromHere(origin, host) {
   if (!origin) return true; // (not a browser)
   let u;
   try { u = new URL(origin); } catch (e) { return false; }
+  if (u.host !== String(host || '').toLowerCase()) return false;
   const h = u.hostname;
-  return u.host === host || !h.includes('.') || /^(127\.\d+\.\d+|10\.\d+\.\d+|192\.168\.\d+|169\.254\.\d+|172\.(1[6-9]|2\d|3[01])\.\d+)\.\d+$/.test(h) || /\.(local|lan|home|internal)$/.test(h);
+  return !h.includes('.') || /^(127\.\d+\.\d+|10\.\d+\.\d+|192\.168\.\d+|169\.254\.\d+|172\.(1[6-9]|2\d|3[01])\.\d+)\.\d+$/.test(h) || /\.(local|lan|home|internal)$/.test(h);
 }
 function acceptUpgrade(req, sock) {
   const key = req.headers['sec-websocket-key'];
@@ -175,8 +202,9 @@ class Room {
     this.broadcastLobby();
   }
 
-  // droppable: a state, the next one will be newer, so it is skipped for whoever can't keep up
-  others(from, msg, droppable = false) { const text = JSON.stringify(msg); for (const q of this.players.values()) if (q !== from && (q.inMatch || msg.t === 'left' || msg.t === 'auth') && !(droppable && q.sock.backlog > FULL_LINE)) q.sock.sendRaw(text); }
+  // droppable: a state, the next one will be newer, so it is skipped for whoever can't keep up (and over UDP it may
+  // get lost on the way)
+  others(from, msg, droppable = false) { const text = JSON.stringify(msg); for (const q of this.players.values()) if (q !== from && (q.inMatch || msg.t === 'left' || msg.t === 'auth') && !(droppable && q.sock.backlog > FULL_LINE)) q.sock.sendRaw(text, droppable); }
   everyone(msg) { const text = JSON.stringify(msg); for (const q of this.players.values()) q.sock.sendRaw(text); }
 
   say(from, text) {
@@ -478,7 +506,12 @@ class Room {
 
   pings() { const o = {}; for (const p of this.players.values()) o[p.id] = p.rtt || 0; return o; }
 
-  // ---- everything that arrives
+  // ---- everything that arrives: one message, or several said in one go
+  take(p, m) {
+    if (!m || typeof m !== 'object' || !this.players.has(p.id)) return;
+    if (m.t === 'B' && Array.isArray(m.m)) { for (const x of m.m.slice(0, 64)) if (x && typeof x === 'object' && x.t !== 'B') this.receive(p, x); } else this.receive(p, m);
+  }
+
   receive(p, m) {
     switch (m.t) {
       case 'ping': p.rtt = Math.max(0, Math.min(9999, Math.round(+m.r) || 0)); p.sock.send({ t: 'pong', c: m.c }); break;
@@ -551,23 +584,718 @@ class Room {
 }
 
 // ---------------------------------------------------------------------------
-// One per server: finds rooms, keeps its own, answers the others
+// Links between two servers. The room's server holds one per server whose players are in the room, and every other
+// server holds one to the room. On it: the players' messages (channel|message) and a few words of their own (!{...}).
+// ---------------------------------------------------------------------------
+// One player of another computer, seen from the room: what the room says to him goes over the link.
+class RemotePort {
+  constructor(link, c) { this.link = link; this.c = c; this.p = null; this.closed = false; }
+  send(obj) { this.sendRaw(JSON.stringify(obj)); }
+  sendRaw(text, droppable = false) { if (!this.closed) this.link.send(this.c + '|' + text, droppable); }
+  get backlog() { return this.link.backlog; }
+  // the room sends him away (he said bye): over there his game hears it
+  close() { if (this.closed) return; this.link.control({ k: 'close', c: this.c }); this.gone(); }
+  // he is gone, whichever way
+  gone() {
+    this.closed = true;
+    if (this.link.ports) this.link.ports.delete(this.c);
+    const room = this.link.svc.room, p = this.p;
+    this.p = null;
+    if (p && room) room.remove(p);
+  }
+}
+
+// TCP: the same frames as the WebSocket of the browsers, the text as it is
+class TcpLink {
+  constructor(svc, sock, peer, head) {
+    this.svc = svc; this.peer = peer; this.kind = 'tcp'; this.up = true; this.closed = false;
+    this.onframe = null; this.onclose = null;
+    this.lastIn = Date.now(); this.lastOut = Date.now();
+    this.sock = new Socket(sock, true);
+    this.sock.onmessage = (text) => {
+      this.lastIn = Date.now();
+      if (text === '!ka' || !this.onframe) return;
+      try { this.onframe(text); } catch (e) { console.error('mp link: ' + e.message); }
+    };
+    this.sock.onclose = () => this.close(false);
+    if (head && head.length) this.sock.feed(head);
+  }
+  get backlog() { return this.sock.backlog; }
+  send(text, droppable = false) {
+    if (this.closed || (droppable && this.sock.backlog > FULL_LINE)) return;
+    this.sock.sendRaw(text); this.lastOut = Date.now();
+  }
+  control(obj) { this.send('!' + JSON.stringify(obj)); }
+  tick(now) {
+    if (this.closed) return;
+    if (now - this.lastIn > DEAD_MS) { this.close(); return; }
+    if (now - this.lastOut > IDLE_MS) { this.sock.sendRaw('!ka'); this.lastOut = now; }
+  }
+  close() {
+    if (this.closed) return;
+    this.closed = true;
+    try { this.sock.close(); } catch (e) { /* gone anyway */ }
+    const f = this.onclose; this.onclose = null;
+    if (f) f();
+  }
+}
+
+// UDP: numbered pieces that are sent again until the other side says it has them, and states that may get lost (the
+// next one is newer anyway). Everything goes through the server's one UDP socket: the answers to its own packets are
+// what a firewall lets in.
+class UdpLink {
+  constructor(svc, peer, id) {
+    this.svc = svc; this.peer = peer; this.id = id; this.kind = 'udp';
+    this.up = false; this.closed = false; this.onframe = null; this.onclose = null; this.onaccept = null;
+    this.seq = 0; this.flight = new Map(); this.queue = []; this.bytes = 0;  // going out
+    this.next = 1; this.held = new Map(); this.part = '';                   // coming in
+    this.uout = []; this.useq = 0; this.uin = 0;                            // states
+    this.ackDue = false; this.soonSet = false;
+    this.lastIn = Date.now(); this.lastOut = 0; this.srtt = 0; this.rto = 200;
+  }
+  get backlog() { return this.bytes; }
+  send(text, droppable = false) {
+    if (this.closed) return;
+    if (droppable) this.uout.push(text);
+    else for (let i = 0; i < text.length; i += CHUNK) { const piece = text.slice(i, i + CHUNK); this.queue.push([++this.seq, piece, i + CHUNK < text.length ? 1 : 0]); this.bytes += piece.length; }
+    this.soon();
+  }
+  control(obj) { this.send('!' + JSON.stringify(obj)); }
+  soon() { if (this.soonSet) return; this.soonSet = true; setImmediate(() => { this.soonSet = false; this.flush(); }); }
+  due(e, now) { return !e.at || now - e.at >= this.rto * Math.min(4, 1 << Math.max(0, e.n - 1)); }
+
+  flush(now = Date.now()) {
+    if (this.closed) return;
+    while (this.queue.length && this.flight.size < WINDOW) { const it = this.queue.shift(); this.flight.set(it[0], { it, at: 0, n: 0 }); }
+    let s = [], u = [], size = 0;
+    const out = () => {
+      const pkt = { t: 'L', l: this.id, a: this.next - 1 };
+      if (this.held.size) pkt.k = [...this.held.keys()].slice(0, 32);
+      if (s.length) pkt.s = s;
+      if (u.length) pkt.u = u;
+      this.svc.sendTo(this.peer, pkt);
+      this.lastOut = now; this.ackDue = false; s = []; u = []; size = 0;
+    };
+    // (sizes as written into the packet: quotes and the like come out longer)
+    const bytes = (x) => Buffer.byteLength(JSON.stringify(x));
+    for (const e of this.flight.values()) {
+      if (!this.due(e, now)) continue;
+      // (sent this often and never answered: the way there is broken, whatever still comes from there)
+      if (e.n >= GIVE_UP) { this.close(); return; }
+      const b = e.b || (e.b = bytes(e.it) + 1);
+      if (size + b > PACKET && (s.length || u.length)) out();
+      s.push(e.it); size += b; e.at = now; e.n++;
+    }
+    for (const text of this.uout) {
+      const item = [++this.useq, text], b = bytes(item) + 1;
+      if (size + b > PACKET && (s.length || u.length)) out();
+      u.push(item); size += b;
+    }
+    this.uout = [];
+    if (s.length || u.length || this.ackDue) out();
+  }
+
+  packet(m) {
+    if (this.closed) return;
+    this.lastIn = Date.now();
+    if (m.t === 'LA' || m.t === 'LN') { if (!this.up && this.onaccept) this.onaccept(m.t === 'LA'); return; }
+    if (m.x) { this.close(false); return; }
+    if (!this.up && this.onaccept) this.onaccept(true); // (data from the other side: it has taken the link)
+    // (only what this end would send: whole numbers, pieces no longer than a piece)
+    if (Number.isInteger(m.a)) this.acked(m.a, Array.isArray(m.k) ? m.k.slice(0, 32).filter(Number.isInteger) : null);
+    let got = false;
+    if (Array.isArray(m.s)) for (const it of m.s) {
+      if (!Array.isArray(it) || !Number.isInteger(it[0]) || typeof it[1] !== 'string' || it[1].length > CHUNK) continue;
+      got = true;
+      if (it[0] >= this.next && it[0] < this.next + WINDOW * 2 && !this.held.has(it[0])) this.held.set(it[0], it);
+    }
+    while (this.held.has(this.next)) {
+      const it = this.held.get(this.next);
+      this.held.delete(this.next); this.next++;
+      this.part += it[1];
+      if (this.part.length > (4 << 20)) { this.close(); return; }
+      if (!it[2]) { const text = this.part; this.part = ''; this.deliver(text); if (this.closed) return; }
+    }
+    if (got) { this.ackDue = true; this.soon(); }
+    if (Array.isArray(m.u)) for (const x of m.u) {
+      if (!Array.isArray(x) || !Number.isInteger(x[0]) || typeof x[1] !== 'string' || x[0] <= this.uin) continue;
+      this.uin = x[0];
+      this.deliver(x[1]);
+      if (this.closed) return;
+    }
+  }
+  acked(a, sack) {
+    const now = Date.now();
+    for (const [seq, e] of this.flight) {
+      if (seq > a && !(sack && sack.includes(seq))) continue;
+      if (e.n === 1 && e.at) { const r = now - e.at; this.srtt = this.srtt ? this.srtt * 0.875 + r * 0.125 : r; this.rto = Math.max(60, Math.min(1000, this.srtt * 2 + 40)); }
+      this.flight.delete(seq); this.bytes -= e.it[1].length;
+    }
+    if (this.queue.length) this.soon();
+  }
+  deliver(text) { if (this.onframe) { try { this.onframe(text); } catch (e) { console.error('mp link: ' + e.message); } } }
+  tick(now) {
+    if (this.closed) return;
+    if (now - this.lastIn > (this.up ? DEAD_MS : LINK_MS + 1000)) { this.close(); return; }
+    if (!this.up) return;
+    let go = this.ackDue || now - this.lastOut > IDLE_MS; // (nothing to say for a while: an empty packet keeps the way open)
+    if (!go) for (const e of this.flight.values()) if (this.due(e, now)) { go = true; break; }
+    if (go) { this.ackDue = true; this.flush(now); }
+  }
+  close(tell = true) {
+    if (this.closed) return;
+    this.closed = true;
+    clearInterval(this.hello);
+    if (tell && this.up) for (let i = 0; i < 3; i++) this.svc.sendTo(this.peer, { t: 'L', l: this.id, x: 1 });
+    this.svc.udpLinks.delete(this.id);
+    if (this.onaccept && !this.up) { const a = this.onaccept; this.onaccept = null; a(false); }
+    const f = this.onclose; this.onclose = null;
+    if (f) f();
+  }
+}
+
+const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// ---------------------------------------------------------------------------
+// One per server: the games connected to it, the search for the room, the room itself or the way to it
 // ---------------------------------------------------------------------------
 class Service {
   constructor(port) {
-    this.port = port; this.room = null; this.udp = null; this.seen = new Map(); this.onLan = null;
+    this.port = port;                 // (the HTTP port: the way in for browsers and TCP links)
     this.me = crypto.randomBytes(4).toString('hex');
-    this.blocked = new Map(); // rooms this computer knows of and can't get into: address, when it last tried
-    this.tried = new Map();   // when a try last failed
-    this.probing = new Set(); // being tried right now
-    this.foreign = new Map(); // rooms of another version of the game: address, when last heard
-    this.fw = null;           // 'blocked': the firewall here probably keeps everybody out
-    this.ticks = 0;
+    this.state = 'idle';              // idle | search | host | member
+    this.room = null;                 // the room, when it is on this computer
+    this.up = null; this.upPeer = null; // the link to the room on another computer
+    this.clients = new Map(); this.nextClient = 1; // the games connected to this server
+    this.links = new Set();           // other servers' links into the room here
+    this.udpLinks = new Map();        // the UDP ones, both ways, by id
+    this.peers = new Map();           // the other servers heard of
+    this.cant = new Map();            // rooms (by address) this computer didn't get into, and when
+    this.foreign = new Map();         // servers of another version of the game: address, when last heard
+    this.trying = new Set();
+    this.sentTo = new Map();          // (the test firewall: where packets went, and when)
+    this.fw = null; this.fwBusy = false; // 'blocked': the firewall here probably keeps browsers of other computers out
+    this.udp = null; this.udpReady = null; this.udpPort = 0;
+    this.onLan = null; this.started = false; this.timer = null; this.ticks = 0; this.slowAt = 0; this.emptyFor = 0;
+    this.lastLobby = null;            // (member) the room's last word on the lobby, to show again with this computer's notes
+    this.lastInfo = null; this.addrCache = null; this.addrAt = 0;
   }
 
+  // ---- the games on this computer (and browsers of others that got their page from here)
+  accept(req, sock) {
+    if (!fromHere(req.headers.origin, req.headers.host)) { sock.destroy(); return; }
+    const ws = acceptUpgrade(req, sock);
+    if (!ws) return;
+    const peer = String(req.socket.remoteAddress).replace('::ffff:', '');
+    const c = { id: this.nextClient++, ws, name: null, guest: !this.isLocalIp(peer), p: null, open: false };
+    ws.onclose = () => this.dropClient(c);
+    ws.onmessage = (m) => { try { this.fromClient(c, m); } catch (e) { console.error('mp: ' + e.message); } };
+  }
+
+  fromClient(c, m) {
+    if (!c.name) {
+      if (!m || m.t !== 'hello') return;
+      if (m.ver !== VERSION) { c.ws.send({ t: 'refused', why: 'Andere Spielversion' }); c.ws.close(); return; }
+      c.name = String(m.name || '').slice(0, 32) || 'Spieler';
+      this.clients.set(c.id, c);
+      this.start();
+      this.place(c);
+      return;
+    }
+    if (c.p) { if (this.room) this.room.take(c.p, m); return; }
+    if (c.open && this.up) this.forward(c, m);
+    // (while the search runs there is no room yet: nothing he says matters until then)
+  }
+
+  // to the room on the other computer: states may get lost on the way, everything else arrives, in order
+  forward(c, m) {
+    const list = m && m.t === 'B' && Array.isArray(m.m) ? m.m.slice(0, 64) : [m], keep = [];
+    for (const x of list) {
+      if (!x || typeof x !== 'object' || x.t === 'B') continue;
+      if (x.t === 'st' || x.t === 'bots') this.up.send(c.id + '|' + JSON.stringify(x), true);
+      else keep.push(x);
+    }
+    if (keep.length) this.up.send(c.id + '|' + JSON.stringify(keep.length === 1 ? keep[0] : { t: 'B', m: keep }));
+  }
+
+  // where somebody new goes: into the room here, through the link to the one over there, or he waits for the search
+  place(c) {
+    if (this.state === 'host' && this.room) this.enter(c);
+    else if (this.state === 'member' && this.up) this.openChannel(c);
+    else { c.ws.send({ t: 'search' }); this.search(); }
+  }
+  enter(c) { c.open = false; c.p = this.room.add(c.ws, c.name); c.p.guest = c.guest; }
+  openChannel(c) {
+    c.p = null; c.open = true;
+    this.up.control({ k: 'open', c: c.id });
+    this.up.send(c.id + '|' + JSON.stringify({ t: 'hello', name: c.name, ver: VERSION }));
+  }
+
+  dropClient(c) {
+    if (!this.clients.delete(c.id)) return;
+    if (c.p && this.room) this.room.remove(c.p);
+    if (c.open && this.up) this.up.control({ k: 'close', c: c.id });
+    c.p = null; c.open = false;
+    if (this.clients.size) return;
+    // nobody on this computer plays any more (a room here stays as long as somebody is in it)
+    if (this.state === 'member') this.leaveUp();
+    else if (this.state === 'search') { this.searchToken = null; this.state = 'idle'; }
+  }
+  leaveUp() {
+    const l = this.up;
+    this.up = null; this.upPeer = null; this.lastLobby = null; this.state = 'idle';
+    if (l) { l.onclose = null; l.close(); }
+  }
+
+  // ---- the search: the oldest room this computer gets into, or a room of its own
+  search() {
+    if (this.state === 'search') return;
+    this.state = 'search';
+    const token = this.searchToken = {};
+    // (whatever goes wrong in there, the games here don't wait forever: a new search a moment later)
+    this.runSearch(token).catch((e) => {
+      console.error('mp search: ' + e.message);
+      if (token !== this.searchToken) return;
+      this.searchToken = null; this.state = 'idle';
+      setTimeout(() => { if (this.state === 'idle' && this.clients.size) this.search(); }, 1000);
+    });
+  }
+  async runSearch(token) {
+    await this.listenUdp();
+    const t0 = Date.now();
+    let asked = 0;
+    for (;;) {
+      if (token !== this.searchToken) return;
+      const gone = Date.now() - t0;
+      if (asked * 600 <= gone) { asked++; this.discover(); }
+      if (gone >= LOOK_MS || (gone >= SETTLE_MS && this.roomsNow().length)) break;
+      await wait(100);
+    }
+    for (const peer of this.roomsNow()) {
+      const link = await this.connectTo(peer);
+      if (token !== this.searchToken) { if (link) link.close(); return; }
+      if (link) { this.becomeMember(link, peer); return; }
+    }
+    if (token === this.searchToken) this.becomeHost();
+  }
+  discover() { this.sendAll({ t: 'who' }); this.sweep({ t: 'who' }); }
+  // the rooms heard of lately, the oldest first
+  roomsNow() {
+    const now = Date.now();
+    return [...this.peers.values()].filter((p) => p.room && p.udp && now - p.roomAt < PEER_MS).sort((a, b) => a.room.born - b.room.born || (a.room.id < b.room.id ? -1 : 1));
+  }
+
+  becomeHost() {
+    this.searchToken = null;
+    if (!this.clients.size) { this.state = 'idle'; return; }
+    this.state = 'host';
+    this.room = new Room(this);
+    this.emptyFor = 0;
+    for (const c of this.clients.values()) this.enter(c);
+    this.beacon();
+    this.sweep(this.roomInfo());
+  }
+
+  becomeMember(link, peer) {
+    this.searchToken = null;
+    if (!this.clients.size) { link.close(); this.state = 'idle'; return; }
+    this.state = 'member'; this.up = link; this.upPeer = peer; this.lastLobby = null;
+    link.onframe = (text) => this.fromHost(link, text);
+    link.onclose = () => this.upLost(link);
+    for (const c of this.clients.values()) this.openChannel(c);
+  }
+
+  fromHost(link, text) {
+    if (link !== this.up) return;
+    if (text[0] === '!') {
+      let m;
+      try { m = JSON.parse(text.slice(1)); } catch (e) { return; }
+      if (!m || typeof m !== 'object') return;
+      if (m.k === 'close') { const c = this.clients.get(m.c); if (c && c.open) { c.open = false; c.ws.close(); } }
+      else if (m.k === 'moved' && m.to && typeof m.to === 'object') this.follow(m.to);
+      return;
+    }
+    const bar = text.indexOf('|'), c = bar > 0 ? this.clients.get(+text.slice(0, bar)) : null;
+    if (!c || !c.open) return;
+    let body = text.slice(bar + 1);
+    // (what the lobby says about the network is about this computer, not the one with the room)
+    if (body.startsWith('{"t":"lobby"')) { this.lastLobby = body; body = this.withInfo(body); if (!body) return; }
+    c.ws.sendRaw(body);
+  }
+  withInfo(body) { try { return JSON.stringify(Object.assign(JSON.parse(body), this.netInfo())); } catch (e) { return null; } }
+
+  // the room over there is gone: the games here wait for the next one, which the search finds or opens
+  upLost(link) {
+    if (link !== this.up) return;
+    // (that room is gone with it: the search doesn't wait for it to answer)
+    if (this.upPeer) { this.upPeer.room = null; this.cant.delete(this.upPeer.ip); }
+    this.up = null; this.upPeer = null; this.lastLobby = null; this.state = 'idle';
+    for (const c of this.clients.values()) { c.open = false; c.ws.send({ t: 'search', lost: true }); }
+    if (this.clients.size) this.search();
+  }
+
+  // the room has gone over to another computer: after it
+  follow(to) {
+    const old = this.up;
+    if (old) { old.onclose = null; setTimeout(() => old.close(), 200); }
+    this.up = null; this.upPeer = null; this.lastLobby = null;
+    for (const c of this.clients.values()) c.open = false;
+    this.state = 'search';
+    const token = this.searchToken = {};
+    const known = this.peers.get(String(to.id));
+    const peer = known && known.room && known.udp ? known : this.peerFrom(to);
+    this.connectTo(peer).then((link) => {
+      if (token !== this.searchToken) { if (link) link.close(); return; }
+      if (link) { this.becomeMember(link, peer); return; }
+      this.state = 'idle';
+      for (const c of this.clients.values()) c.ws.send({ t: 'search', lost: true });
+      if (this.clients.size) this.search();
+    }).catch((e) => { console.error('mp follow: ' + e.message); if (token === this.searchToken) { this.searchToken = null; this.state = 'idle'; if (this.clients.size) this.search(); } });
+  }
+  // (the address as the room's old computer saw it: if the new room is on that computer, its own address)
+  peerFrom(to) {
+    const ip = String(to.ip || ''), id = String(to.id || '');
+    const p = { id, ip: this.isLocalIp(ip) ? '127.0.0.1' : ip, lan: ip, udp: +to.udp || 0, http: +to.http || 0, room: to.room && typeof to.room === 'object' ? { id: String(to.room.id), born: +to.room.born || 0, players: 0, state: 'lobby', cant: [] } : null, roomAt: Date.now(), at: Date.now() };
+    if (id) this.peers.set(id, p);
+    return p;
+  }
+
+  // Two rooms in one network become one: the younger gives way to the older. Unless nobody gets into the older one
+  // from where the younger is: then the room ends up where it works.
+  consider(peer) {
+    const r = this.room, pr = peer.room;
+    if (this.state !== 'host' || !r || r.state !== 'lobby' || !pr || pr.id === r.id || this.trying.size) return;
+    const older = pr.born < r.born || (pr.born === r.born && pr.id < r.id);
+    const shut = !older && !this.links.size && !this.guestsHere() && pr.cant.some((ip) => this.isLocalIp(ip));
+    if (!older && !shut) return;
+    if (Date.now() - (this.cant.get(peer.ip) || 0) < RETRY_MS) return;
+    this.trying.add(peer.id);
+    this.connectTo(peer).then((link) => {
+      this.trying.delete(peer.id);
+      if (!link) return;
+      if (this.state !== 'host' || this.room !== r || r.state !== 'lobby') { link.close(); return; }
+      this.giveWay(link, peer, pr);
+    }).catch((e) => { this.trying.delete(peer.id); console.error('mp merge: ' + e.message); });
+  }
+
+  // this room goes into the other one: whoever is in it over the network follows, the players here come along
+  // (pr: that room as it was heard of when this began; by now the other computer may have said something else)
+  giveWay(link, peer, pr) {
+    const r = this.room;
+    const to = { id: peer.id, ip: peer.ip === '127.0.0.1' ? (this.lanAddress() || '127.0.0.1') : peer.ip, udp: peer.udp, http: peer.http, room: { id: pr.id, born: pr.born } };
+    for (const l of this.links) { l.onclose = null; l.control({ k: 'moved', to }); setTimeout(() => l.close(), 300); }
+    this.links.clear();
+    this.room = null;
+    if (r) r.resetLobby();
+    this.tellNoRoom();
+    for (const c of this.clients.values()) c.p = null;
+    this.becomeMember(link, peer);
+  }
+
+  closeRoom() {
+    const r = this.room;
+    this.room = null;
+    if (r) r.resetLobby();
+    for (const l of [...this.links]) { l.onclose = null; l.close(); }
+    this.links.clear();
+    this.tellNoRoom();
+    if (this.state === 'host') this.state = 'idle';
+  }
+
+  // ---- links: TCP where it gets through, UDP a moment later or where it doesn't
+  connectTo(peer) {
+    return new Promise((resolve) => {
+      let done = false, udp = null, cancelTcp = null, later = null;
+      const finish = (link) => {
+        if (done) { if (link) link.close(); return; }
+        done = true; clearTimeout(timer); clearTimeout(later);
+        if (cancelTcp) { const c = cancelTcp; cancelTcp = null; c(); }
+        if (udp && udp !== link) udp.close(udp.up);
+        if (link) this.cant.delete(peer.ip); else this.cant.set(peer.ip, Date.now());
+        resolve(link);
+      };
+      const timer = setTimeout(() => finish(null), LINK_MS);
+      const goUdp = () => { if (done || udp || !this.udp || !peer.udp) return; udp = this.openUdpLink(peer, (l) => finish(l)); };
+      if (!NO_TCP && peer.http) {
+        cancelTcp = this.tcpLink(peer, (l) => { cancelTcp = null; if (l) finish(l); else goUdp(); });
+        later = setTimeout(goUdp, UDP_AFTER_MS);
+      } else goUdp();
+    });
+  }
+
+  tcpLink(peer, done) {
+    let settled = false, buf = Buffer.alloc(0);
+    const s = net.connect({ host: peer.ip, port: peer.http });
+    const fail = () => { if (settled) return; settled = true; clearTimeout(t); s.destroy(); done(null); };
+    const t = setTimeout(fail, LINK_MS - 300);
+    s.on('error', fail);
+    s.once('connect', () => s.write(`GET /mp/link HTTP/1.1\r\nHost: ${peer.ip}:${peer.http}\r\nUpgrade: bw69-link\r\nConnection: Upgrade\r\nX-BW69: ${VERSION} ${this.me} ${peer.room ? peer.room.id : '-'}\r\n\r\n`));
+    const onData = (d) => {
+      buf = Buffer.concat([buf, d]);
+      const end = buf.indexOf('\r\n\r\n');
+      if (end < 0) { if (buf.length > 4096) fail(); return; }
+      s.removeListener('data', onData);
+      if (!/^HTTP\/1\.1 101/.test(buf.subarray(0, end).toString('latin1'))) { fail(); return; }
+      settled = true; clearTimeout(t);
+      s.removeListener('error', fail);
+      done(new TcpLink(this, s, peer, buf.subarray(end + 4)));
+    };
+    s.on('data', onData);
+    return fail;
+  }
+
+  // (the room's end of a TCP link)
+  acceptLink(req, sock, head) {
+    const h = String(req.headers['x-bw69'] || '').split(' ');
+    if (req.headers.origin || String(req.headers.upgrade || '').toLowerCase() !== 'bw69-link' || +h[0] !== VERSION || !h[1] || TEST_FW) { sock.destroy(); return; }
+    if (this.state !== 'host' || !this.room || this.room.id !== h[2] || this.links.size >= MAX_LINKS) { try { sock.end('HTTP/1.1 409 Conflict\r\nConnection: close\r\n\r\n'); } catch (e) { sock.destroy(); } return; }
+    sock.write('HTTP/1.1 101 Switching Protocols\r\nUpgrade: bw69-link\r\nConnection: Upgrade\r\n\r\n');
+    const ip = String(req.socket.remoteAddress).replace('::ffff:', '');
+    this.adopt(new TcpLink(this, sock, { id: h[1], ip }, head));
+  }
+
+  openUdpLink(peer, done) {
+    const id = crypto.randomBytes(6).toString('hex'), l = new UdpLink(this, peer, id);
+    this.udpLinks.set(id, l);
+    const hello = () => this.sendTo(peer, { t: 'LH', l: id, room: peer.room ? peer.room.id : '-' });
+    l.onaccept = (ok) => { l.onaccept = null; clearInterval(l.hello); if (ok) { l.up = true; done(l); } else { l.close(false); done(null); } };
+    l.hello = setInterval(hello, HELLO_MS);
+    hello();
+    return l;
+  }
+
+  // (the room's end of a UDP link: the same link however often the hello comes, it may have crossed an answer)
+  linkHello(peer, m) {
+    const id = String(m.l || '');
+    if (!/^[0-9a-f]{8,16}$/.test(id)) return;
+    let l = this.udpLinks.get(id);
+    if (!l) {
+      if (this.state !== 'host' || !this.room || this.room.id !== m.room || this.links.size >= MAX_LINKS) { this.sendTo(peer, { t: 'LN', l: id }); return; }
+      l = new UdpLink(this, peer, id);
+      l.up = true;
+      this.udpLinks.set(id, l);
+      this.adopt(l);
+    }
+    if (l.peer.id === peer.id) { l.peer = peer; this.sendTo(peer, { t: 'LA', l: id }); }
+  }
+
+  // a link into the room here: the players of that computer come and go on it
+  adopt(l) {
+    this.links.add(l);
+    l.ports = new Map(); l.born = Date.now(); l.bareSince = Date.now();
+    l.onframe = (text) => this.fromMember(l, text);
+    l.onclose = () => { this.links.delete(l); for (const port of [...l.ports.values()]) port.gone(); };
+  }
+
+  fromMember(l, text) {
+    if (!this.links.has(l)) return;
+    if (text[0] === '!') {
+      let m;
+      try { m = JSON.parse(text.slice(1)); } catch (e) { return; }
+      if (!m || typeof m !== 'object') return;
+      const c = +m.c;
+      if (!(c > 0 && Number.isInteger(c))) return;
+      if (m.k === 'open' && !l.ports.has(c)) {
+        // (a room this full has no place left: he is told so instead of waiting for nothing)
+        if (l.ports.size >= MAX_PORTS) { l.send(c + '|' + JSON.stringify({ t: 'refused', why: 'Der Raum ist voll.' })); l.control({ k: 'close', c }); return; }
+        l.ports.set(c, new RemotePort(l, c));
+        l.bareSince = 0;
+      } else if (m.k === 'close') {
+        const port = l.ports.get(c);
+        if (port) port.gone();
+        if (!l.ports.size) l.bareSince = Date.now();
+      }
+      return;
+    }
+    const bar = text.indexOf('|'), port = bar > 0 ? l.ports.get(+text.slice(0, bar)) : null;
+    if (!port || !this.room) return;
+    let m;
+    try { m = JSON.parse(text.slice(bar + 1)); } catch (e) { return; }
+    if (!m || typeof m !== 'object') return;
+    if (!port.p) {
+      // his first word: who he is
+      if (m.t !== 'hello') return;
+      if (m.ver !== VERSION) { port.send({ t: 'refused', why: 'Andere Spielversion' }); port.close(); return; }
+      port.p = this.room.add(port, m.name);
+      port.p.guest = true;
+      return;
+    }
+    try { this.room.take(port.p, m); } catch (e) { console.error('mp: ' + e.message); }
+  }
+
+  // ---- UDP: one socket for finding each other and for the links
+  listenUdp() {
+    if (this.udpReady) return this.udpReady;
+    this.udpReady = new Promise((resolve) => {
+      // (the usual port first; a second server on this computer takes any other: it still finds the rest, they answer it)
+      const bind = (port, again) => {
+        const s = dgram.createSocket({ type: 'udp4' });
+        s.on('message', (b, from) => { try { this.onPacket(b, from); } catch (e) { console.error('mp udp: ' + e.message); } });
+        s.once('error', () => { try { s.close(); } catch (e) { /* never bound */ } if (again) bind(0, false); else resolve(false); });
+        s.bind({ port, address: TEST ? '127.0.0.1' : undefined }, () => {
+          s.removeAllListeners('error');
+          s.on('error', () => { /* a packet nobody could take, or no way there: never mind */ });
+          this.udp = s; this.udpPort = s.address().port;
+          if (!TEST) {
+            try { s.setBroadcast(true); s.setMulticastTTL(1); s.setMulticastLoopback(true); } catch (e) { /* plain packets still work */ }
+            try { s.addMembership(GROUP); } catch (e) { /* no multicast here */ }
+            for (const a of this.addresses()) { try { s.addMembership(GROUP, a.address); } catch (e) { /* this card doesn't do multicast */ } }
+          }
+          resolve(true);
+        });
+      };
+      bind(UDP_PORT, true);
+    });
+    return this.udpReady;
+  }
+
+  packet(obj) { return Buffer.from(JSON.stringify({ g: 'bw69', v: VERSION, from: this.me, ...obj })); }
+  raw(b, port, ip) {
+    if (!this.udp || !port) return;
+    if (TEST_FW) this.sentTo.set(ip + ':' + port, Date.now());
+    if (TEST_LOSS && Math.random() < TEST_LOSS) return;
+    const go = () => { try { this.udp.send(b, port, ip); } catch (e) { /* no way there */ } };
+    if (TEST_JITTER) setTimeout(go, Math.random() * TEST_JITTER); else go();
+    if (TEST_DUP && Math.random() < TEST_DUP) setTimeout(go, Math.random() * (TEST_JITTER || 20));
+  }
+  sendTo(peer, obj) { this.raw(this.packet(obj), peer.udp, peer.ip); }
+  // to everybody: multicast and broadcast, and to every server heard of (that keeps the way back open through firewalls)
+  sendAll(obj) {
+    if (!this.udp) return;
+    const b = this.packet(obj), now = Date.now();
+    if (TEST) { for (const p of TEST_PEERS) if (p !== this.udpPort) this.raw(b, p, '127.0.0.1'); return; }
+    for (const addr of [GROUP, '255.255.255.255', ...this.broadcasts()]) this.raw(b, UDP_PORT, addr);
+    for (const p of this.peers.values()) if (now - p.at < 60000) this.raw(b, p.udp, p.ip);
+  }
+  // Every computer around, one at a time. Plenty of routers swallow broadcasts between wireless devices but not this, and a
+  // firewall that keeps out everything from outside lets in what answers a packet of its own: two servers that both do
+  // this get through to each other.
+  sweep(obj) {
+    if (!this.udp) return;
+    const b = this.packet(obj);
+    if (TEST) { for (const p of TEST_PEERS) if (p !== this.udpPort) this.raw(b, p, '127.0.0.1'); return; }
+    for (const a of this.addresses()) {
+      if (a.address.startsWith('169.254.') || VIRTUAL.test(a.name)) continue;
+      const net24 = a.address.slice(0, a.address.lastIndexOf('.') + 1);
+      for (let i = 1; i < 255; i++) if (net24 + i !== a.address) this.raw(b, UDP_PORT, net24 + i);
+    }
+  }
+
+  onPacket(buf, from) {
+    // (the test firewall: only what answers a packet sent there lately)
+    if (TEST_FW && Date.now() - (this.sentTo.get(from.address + ':' + from.port) || 0) >= FLOW_MS) return;
+    if (buf.length > 65000) return;
+    let m;
+    try { m = JSON.parse(buf.toString()); } catch (e) { return; }
+    if (!m || m.g !== 'bw69' || typeof m.from !== 'string' || m.from.length > 32 || m.from === this.me) return;
+    if (m.v !== VERSION) { if (m.t === 'room' && (this.foreign.size < 64 || this.foreign.has(from.address))) this.foreign.set(from.address, Date.now()); return; }
+    const now = Date.now(), ip = this.isLocalIp(from.address) ? '127.0.0.1' : from.address;
+    let peer = this.peers.get(m.from);
+    if (!peer) {
+      // (a full table makes room by forgetting whoever was heard from longest ago, never the room this one is in)
+      if (this.peers.size >= 256) {
+        let old = null;
+        for (const p of this.peers.values()) if (p !== this.upPeer && (!old || p.at < old.at)) old = p;
+        if (old) this.peers.delete(old.id);
+      }
+      peer = { id: m.from, room: null, roomAt: 0, http: 0 };
+      this.peers.set(m.from, peer);
+    }
+    peer.ip = ip; peer.lan = from.address; peer.udp = from.port; peer.at = now;
+    switch (m.t) {
+      case 'who': if (this.state === 'host' && this.room) this.sendTo(peer, this.roomInfo()); break;
+      case 'room':
+        peer.room = { id: String(m.id), born: +m.born || 0, players: +m.players || 0, state: String(m.state || ''), cant: Array.isArray(m.cant) ? m.cant.slice(0, 16).map(String) : [] };
+        peer.http = +m.port || 0; peer.roomAt = now;
+        this.consider(peer);
+        break;
+      case 'noroom': peer.room = null; break;
+      case 'LH': this.linkHello(peer, m); break;
+      case 'LA': case 'LN': case 'L': { const l = this.udpLinks.get(String(m.l)); if (l && l.peer.id === peer.id) { l.peer = peer; l.packet(m); } break; }
+      default: break;
+    }
+  }
+
+  roomInfo() { const r = this.room; return { t: 'room', id: r.id, born: r.born, port: this.port, players: r.players.size, state: r.state, cant: this.cantNow() }; }
+  beacon() { if (this.room) this.sendAll(this.roomInfo()); }
+  tellNoRoom() { this.sendAll({ t: 'noroom' }); }
+
+  // the rooms this computer knows of and doesn't get into (only as long as they are still there)
+  cantNow() {
+    const now = Date.now();
+    return [...this.cant].filter(([ip, at]) => now - at < 20000 && [...this.peers.values()].some((p) => p.ip === ip && p.room && now - p.roomAt < PEER_MS)).map(([ip]) => ip);
+  }
+  guestsHere() { return [...this.clients.values()].some((c) => c.guest); }
+
+  // what the people in the lobby should know about the network, from this computer's point of view
+  netInfo() {
+    const now = Date.now();
+    return {
+      addr: TEST ? [] : this.shareAddresses().slice(0, 3).map((ip) => ip + ':' + this.port),
+      blocked: this.cantNow(),
+      foreign: [...this.foreign].filter((f) => now - f[1] < 5000).map((f) => f[0]),
+      // (somebody from another computer is in here through his browser: whatever the firewall settings say, it lets him in)
+      fw: this.guestsHere() ? 'ok' : this.fw,
+      via: this.up ? this.up.kind : this.room ? 'here' : null,
+    };
+  }
+  // (a member shows the room's lobby again with its own notes when they change)
+  pushInfo() {
+    if (this.room) { this.room.broadcastLobby(); return; }
+    if (!this.lastLobby) return;
+    const body = this.withInfo(this.lastLobby);
+    if (body) for (const c of this.clients.values()) if (c.open) c.ws.sendRaw(body);
+  }
+
+  // ---- the first time somebody here plays multiplayer: the network
+  start() {
+    if (this.started) return;
+    this.started = true;
+    if (this.onLan && !TEST) this.onLan();
+    this.listenUdp();
+    if (!TEST) this.checkFirewall();
+    this.timer = setInterval(() => { try { this.tick(); } catch (e) { console.error('mp tick: ' + e.message); } }, 50);
+  }
+
+  tick() {
+    const now = Date.now();
+    for (const l of [...this.udpLinks.values()]) l.tick(now);
+    for (const l of [...this.links]) if (l.kind === 'tcp') l.tick(now);
+    if (this.up && this.up.kind === 'tcp') this.up.tick(now);
+    if (now - this.slowAt < BEACON_MS) return;
+    // ---- once a second
+    this.slowAt = now; this.ticks++;
+    if (this.room) this.beacon();
+    // (everybody who plays keeps sweeping the network: that is how latecomers and firewalls get through)
+    if ((this.room || this.clients.size) && this.ticks % SWEEP_EVERY === 0) this.sweep(this.room ? this.roomInfo() : { t: 'who' });
+    if (this.fw === 'blocked' && this.ticks % 15 === 0) this.checkFirewall();
+    // a room nobody is in any more, with nobody on this computer who wants one, closes
+    if (this.room && !this.room.players.size && !this.clients.size) { if (++this.emptyFor >= 5) this.closeRoom(); } else this.emptyFor = 0;
+    for (const [id, p] of this.peers) if (now - p.at > 60000) this.peers.delete(id);
+    for (const [ip, at] of this.cant) if (now - at > 60000) this.cant.delete(ip);
+    for (const [ip, at] of this.foreign) if (now - at > 60000) this.foreign.delete(ip);
+    // (a link into the room that has no player on it for a while is no use to anybody: it only takes a place)
+    for (const l of [...this.links]) if (l.bareSince && now - l.bareSince > BARE_MS) { l.onclose = null; this.links.delete(l); l.close(); }
+    for (const [k, at] of this.sentTo) if (now - at > FLOW_MS) this.sentTo.delete(k);
+    const info = JSON.stringify(this.netInfo());
+    if (info !== this.lastInfo) { this.lastInfo = info; this.pushInfo(); }
+  }
+
+  // the app is closing: the others hear it now instead of after a while
+  shutdown() {
+    for (const l of [...this.udpLinks.values()]) l.close(true);
+    for (const l of [...this.links]) l.close();
+    if (this.up) this.up.close();
+    if (this.room) this.tellNoRoom();
+  }
+
+  // ---- this computer's addresses
   addresses() {
+    const now = Date.now();
+    if (this.addrCache && now - this.addrAt < 2000) return this.addrCache;
     const out = [];
     for (const [name, list] of Object.entries(os.networkInterfaces())) for (const a of list || []) if ((a.family === 'IPv4' || a.family === 4) && !a.internal) out.push({ ...a, name });
+    this.addrCache = out; this.addrAt = now;
     return out;
   }
   broadcasts() {
@@ -576,145 +1304,7 @@ class Service {
       return ip.map((b, i) => (b & mask[i]) | (~mask[i] & 255)).join('.');
     });
   }
-
-  listenUdp() {
-    if (this.udp) return this.udpReady;
-    const s = this.udp = dgram.createSocket({ type: 'udp4', reuseAddr: true });
-    this.udpReady = new Promise((resolve) => {
-      s.on('error', () => resolve(false));
-      s.bind(UDP_PORT, () => {
-        try { s.setBroadcast(true); s.setMulticastLoopback(true); s.setMulticastTTL(1); s.addMembership(GROUP); for (const a of this.addresses()) { try { s.addMembership(GROUP, a.address); } catch (e) { /* this one doesn't do multicast */ } } } catch (e) { /* the plain broadcast still works */ }
-        resolve(true);
-      });
-    });
-    s.on('message', (buf, from) => this.onPacket(buf, from));
-    return this.udpReady;
-  }
-
-  packet(obj) { return Buffer.from(JSON.stringify({ g: 'bw69', v: VERSION, from: this.me, ...obj })); }
-
-  sendUdp(obj) {
-    if (!this.udp) return;
-    const b = this.packet(obj);
-    const to = [GROUP, '255.255.255.255', ...this.broadcasts()];
-    for (const addr of to) { try { this.udp.send(b, UDP_PORT, addr); } catch (e) { /* no route there */ } }
-  }
-
-  // Everybody around, one at a time. Plenty of routers swallow broadcasts between wireless devices but not this. And a firewall that
-  // drops every packet from outside lets the answer to a packet of its own through.
-  sweep(obj) {
-    if (!this.udp) return;
-    const b = this.packet(obj);
-    for (const a of this.addresses()) {
-      if (a.address.startsWith('169.254.') || VIRTUAL.test(a.name)) continue;
-      const net24 = a.address.slice(0, a.address.lastIndexOf('.') + 1);
-      for (let i = 1; i < 255; i++) if (net24 + i !== a.address) { try { this.udp.send(b, UDP_PORT, net24 + i); } catch (e) { /* no route there */ } }
-    }
-  }
-
-  onPacket(buf, from) {
-    let m;
-    try { m = JSON.parse(buf.toString()); } catch (e) { return; }
-    if (!m || m.g !== 'bw69' || m.from === this.me) return;
-    if (m.v !== VERSION) { if (m.t === 'room') this.foreign.set(from.address, Date.now()); return; }
-    if (m.t === 'who') { if (this.room && this.udp) { try { this.udp.send(this.packet(this.roomInfo()), from.port, from.address); } catch (e) { /* gone */ } } return; }
-    if (m.t !== 'room') return;
-    // what a room on this same computer can be reached by
-    const entry = { id: m.id, born: m.born, ip: this.isLocal(from.address) ? '127.0.0.1' : from.address, lan: from.address, port: m.port, players: m.players, state: m.state, at: Date.now() };
-    this.seen.set(m.id, entry);
-    this.consider(entry, m);
-  }
-
-  // Two rooms on one network should be one: the younger gives way to the older one. Unless nobody gets into the older one, which is what
-  // a firewall nobody has answered does. Then that one gives way, and the room ends up on a computer that works.
-  async consider(e, m) {
-    const r = this.room;
-    if (!r || r.id === m.id || r.state !== 'lobby') return;
-    const older = m.born < r.born || (m.born === r.born && m.id < r.id), nobodyGetsIn = !r.hasGuests() && (m.cant || []).some((ip) => this.isLocal(ip));
-    if (!older && !nobodyGetsIn) return;
-    // (a failed try waits a moment before the next one, a room that works doesn't have to wait for anything)
-    if (this.probing.has(e.lan) || Date.now() - (this.tried.get(e.lan) || 0) < RETRY_MS) return;
-    this.probing.add(e.lan);
-    const ok = await this.reachable(e);
-    this.probing.delete(e.lan);
-    if (!ok) { this.tried.set(e.lan, Date.now()); this.blocked.set(e.lan, Date.now()); return; }
-    this.blocked.delete(e.lan);
-    if (this.room === r && r.state === 'lobby') this.moveTo(e);
-  }
-
-  // A firewall lets the announcement out and nothing in, so seeing a room doesn't mean anybody can get there.
-  reachable(e) {
-    return new Promise((res) => {
-      const s = net.connect({ host: e.lan, port: e.port });
-      const done = (ok) => { clearTimeout(t); s.destroy(); res(ok); }, t = setTimeout(() => done(false), REACH_MS);
-      s.once('connect', () => done(true));
-      s.once('error', () => done(false));
-    });
-  }
-
-  isLocal(ip) { return this.addresses().some((a) => a.address === ip) || ip === '127.0.0.1'; }
-
-  roomInfo() { const r = this.room; return { t: 'room', id: r.id, born: r.born, port: this.port, players: r.players.size, state: r.state, cant: this.blockedRooms() }; }
-
-  beacon() { if (this.room) this.sendUdp(this.roomInfo()); }
-
-  // (only as long as that room is still there)
-  blockedRooms() { const now = Date.now(); return [...this.blocked.keys()].filter((ip) => [...this.seen.values()].some((e) => e.lan === ip && now - e.at < 4000)); }
-
-  // what the people in the lobby should know about the network
-  netInfo() {
-    const now = Date.now();
-    // (someone from another computer is in here: whatever the firewall settings look like, they let him through)
-    return { addr: this.shareAddresses().slice(0, 3).map((ip) => ip + ':' + this.port), blocked: this.blockedRooms(), foreign: [...this.foreign].filter((f) => now - f[1] < 5000).map((f) => f[0]), fw: this.room && this.room.hasGuests() ? 'ok' : this.fw };
-  }
-
-  // once a second, while there is a room
-  tick() {
-    const r = this.room;
-    if (!r) return;
-    this.beacon();
-    this.ticks++;
-    // (whoever is alone keeps looking for the others, however late they come)
-    if (r.state === 'lobby' && r.players.size < 2 && this.ticks % SWEEP_TICKS === 0) this.sweep({ t: 'who' });
-    if (this.fw === 'blocked' && this.ticks % FIREWALL_TICKS === 0) this.checkFirewall();
-    const info = JSON.stringify(this.netInfo());
-    if (info !== this.lastInfo) { this.lastInfo = info; r.broadcastLobby(); }
-  }
-
-  mainAdapter() { const a = this.rankedAddresses()[0]; return a ? a.name : null; }
-
-  checkFirewall(done) {
-    if (this.fwBusy) { if (done) done(); return; }
-    this.fwBusy = true;
-    firewall.check(this.mainAdapter(), (s) => { this.fwBusy = false; this.fw = s; if (done) done(); });
-  }
-
-  // whoever sits at this computer asked for it, and Windows asks once more
-  openFirewall(done) { firewall.open((ok) => { this.fwBusy = false; this.checkFirewall(() => done({ ok, fw: this.fw })); }); }
-
-  moveTo(entry) {
-    const r = this.room;
-    if (!r) return;
-    for (const p of r.connected()) p.sock.send({ t: 'move', ip: entry.lan, port: entry.port, sameHost: this.isLocal(entry.lan) });
-    this.closeRoom();
-  }
-
-  closeRoom() {
-    clearInterval(this.beaconTimer);
-    const r = this.room;
-    this.room = null;
-    if (r) { r.resetLobby(); for (const p of r.connected()) p.sock.close(); }
-  }
-
-  openRoom() {
-    if (this.room) return this.room;
-    this.room = new Room(this);
-    this.lastInfo = null;
-    this.beaconTimer = setInterval(() => this.tick(), BEACON_MS);
-    this.beacon();
-    return this.room;
-  }
-
+  isLocalIp(ip) { return /^127\./.test(ip) || ip === '::1' || this.addresses().some((a) => a.address === ip); }
   // The network cards others can reach this computer by, the likeliest first. Nothing is ruled out: on a direct cable 169.254 is all there
   // is, and a computer sharing its own hotspot does end in .1. Elsewhere that usually means a virtual card.
   rankedAddresses() {
@@ -726,59 +1316,16 @@ class Service {
     return (good.length ? good : list.slice(0, 1)).map((a) => a.address);
   }
   lanAddress() { return this.shareAddresses()[0] || null; }
+  mainAdapter() { const a = this.rankedAddresses()[0]; return a ? a.name : null; }
 
-  ownRoom() { return { own: true, room: this.room.id, port: this.port, lan: this.lanAddress() }; }
-
-  // ---- "where do I go?"
-  async find(preferLocalOnly) {
-    if (this.onLan) this.onLan();
-    await this.listenUdp();
-    this.checkFirewall();
-    if (this.room) return this.ownRoom();
-    if (!preferLocalOnly) {
-      this.sendUdp({ t: 'who' });
-      this.sweep({ t: 'who' });
-      await new Promise((r) => setTimeout(r, LOOK_MS / 2));
-      this.sendUdp({ t: 'who' });
-      await new Promise((r) => setTimeout(r, LOOK_MS / 2));
-    }
-    if (this.room) return this.ownRoom();
-    const now = Date.now(), rooms = [...this.seen.values()].filter((e) => now - e.at < 4000).sort((a, b) => a.born - b.born);
-    for (const e of rooms) {
-      if (await this.reachable(e)) { this.blocked.delete(e.lan); return { own: false, room: e.id, ip: e.lan, port: e.port, sameHost: this.isLocal(e.lan) }; }
-      this.blocked.set(e.lan, Date.now()); this.tried.set(e.lan, Date.now());
-    }
-    // nothing there, or nothing anybody can get into: then the room is here
-    if (!this.room) this.openRoom();
-    return this.ownRoom();
+  // ---- the Windows firewall: only browsers of other computers need it to let them in
+  checkFirewall(done) {
+    if (this.fwBusy) { if (done) done(); return; }
+    this.fwBusy = true;
+    firewall.check(this.mainAdapter(), (s) => { this.fwBusy = false; this.fw = s; if (done) done(); });
   }
-
-  // ---- a browser connects
-  accept(req, sock) {
-    if (!fromHere(req.headers.origin, req.headers.host)) { sock.destroy(); return; }
-    const peer = String(req.socket.remoteAddress).replace('::ffff:', ''), guest = !this.isLocal(peer);
-    this.blocked.delete(peer); // (whoever made it here, he has given up on his own room)
-    const ws = acceptUpgrade(req, sock);
-    if (!ws) return;
-    let p = null;
-    const room = () => this.room;
-    ws.onclose = () => { if (p && room()) room().remove(p); };
-    ws.onmessage = (m) => {
-      if (!p) {
-        if (m.t !== 'hello') return;
-        if (m.ver !== VERSION) { ws.send({ t: 'refused', why: 'Andere Spielversion' }); ws.close(); return; }
-        const r = this.openRoom(); // (a room may have just gone away and someone gets here late: he opens the next one)
-        p = r.add(ws, m.name);
-        p.guest = guest;
-        return;
-      }
-      try {
-        const r = room();
-        if (!r) return;
-        if (m.t === 'B' && Array.isArray(m.m)) { for (const x of m.m.slice(0, 64)) if (x && typeof x === 'object' && x.t !== 'B') r.receive(p, x); } else r.receive(p, m);
-      } catch (e) { console.error('mp: ' + e.message); }
-    };
-  }
+  // whoever sits at this computer asked for it, and Windows asks once more
+  openFirewall(done) { firewall.open((ok) => { this.fwBusy = false; this.checkFirewall(() => done({ ok, fw: this.fw })); }); }
 }
 
 module.exports = { Service, VERSION };

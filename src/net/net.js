@@ -8,8 +8,11 @@ import { SKIN_IDS } from '../weapons/skins.js';
 // The game's end of the room in server/mp.js: the connection, the lobby state, and everything
 // a match has to tell the others or hears from them. Everybody owns his own body, one
 // player owns the bots; a hit goes to the owner, and he says when somebody is dead.
+// The game only ever talks to the server its page came from. That server finds the room
+// (on this computer or another one) and passes everything on; when the room changes or
+// goes away, this hears it from there and simply waits for the next one.
 // =============================================================================
-const VERSION = 6, SEND_EVERY = 0.05, BOTS_EVERY = 0.05, PING_MS = 2000, FULL_LINE = 32768;
+const VERSION = 7, SEND_EVERY = 0.05, BOTS_EVERY = 0.05, PING_MS = 2000, FULL_LINE = 32768;
 
 export class Net {
   constructor(game) {
@@ -19,61 +22,89 @@ export class Net {
     this.onChange = null; // the lobby screen listens here
     this.byId = new Map();
     this.sendT = 0; this.botsT = 0; this.counter = 0; this.clockT = 0;
-    this.name = ''; this.tries = 0; this.own = false;
+    this.name = ''; this.tries = 0; this.offline = false; this.searchNote = null;
     this.out = []; this.clocks = new Map(); this.rtt = 0; this.pings = {}; this.pinger = null;
   }
 
   changed() { if (this.onChange) this.onChange(); }
 
   // ---------------------------------------------------------------- connecting
-  async join(name) {
-    this.name = name;
-    this.status = 'search'; this.error = null; this.changed();
-    // (a page opened straight from the disk has no server behind it to find the others)
-    if (location.protocol === 'file:') return this.fail('Multiplayer braucht den Spielserver: Starte die Windows-Version oder start.bat. Mitspielen geht auch so: Öffne im Browser die Adresse, die ein anderer PC in seiner Lobby zeigt.');
-    let r;
-    try { r = await (await fetch('/mp/find', { cache: 'no-store' })).json(); } catch (e) { return this.fail(this.onThisPc ? 'Der Spielserver antwortet nicht. Läuft das Spiel (Windows-Version oder start.bat) noch?' : 'Der PC mit dem Raum antwortet nicht mehr. Läuft das Spiel dort noch?'); }
-    if (this.status !== 'search') return;
-    if (r.error) return this.fail('Raumsuche fehlgeschlagen');
-    this.own = !!r.own;
-    this.connect(r.own ? location.host : (r.ip + ':' + r.port));
+  // To the server of this page; it does the searching. A page opened straight from the disk has no server: the lobby
+  // asks for the address of a computer that has one (offline).
+  join(name) {
+    this.name = name; this.error = null; this.offline = false; this.tries = 0; this.searchNote = null;
+    if (location.protocol === 'file:') { this.status = 'off'; this.offline = true; this.changed(); return; }
+    this.status = 'search'; this.changed();
+    this.connect();
   }
 
   get onThisPc() { return /^(localhost|127\.)/.test(location.hostname); }
 
-  connect(host) {
-    this.status = 'search'; this.changed();
-    const ws = this.ws = new WebSocket('ws://' + host + '/mp');
-    this.moved = false;
-    // (a firewall doesn't say no, it just never answers)
-    const slow = setTimeout(() => { if (ws === this.ws && ws.readyState === 0) ws.close(); }, 6000);
-    ws.onopen = () => { clearTimeout(slow); ws.send(JSON.stringify({ t: 'hello', name: this.name, ver: VERSION })); };
+  connect() {
+    this.drop(); // (never two connections at once: the old one would stay in the room as a second player)
+    const ws = this.ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/mp');
+    // (a server that hangs doesn't say no, it just never answers)
+    const slow = setTimeout(() => { if (ws === this.ws && ws.readyState === 0) ws.close(); }, 5000);
+    // (one given up on while it was still on its way says nothing once it gets there: it closes again)
+    ws.onopen = () => { clearTimeout(slow); if (ws !== this.ws) { try { ws.close(); } catch (e) { /* gone */ } return; } ws.send(JSON.stringify({ t: 'hello', name: this.name, ver: VERSION })); };
     ws.onmessage = (e) => { if (ws === this.ws) { try { this.receive(JSON.parse(e.data)); } catch (err) { console.error(err); } } };
-    ws.onclose = () => { clearTimeout(slow); if (ws === this.ws && !this.moved) this.lost(); };
+    ws.onclose = () => { clearTimeout(slow); if (ws === this.ws) this.lost(); };
     ws.onerror = () => {};
   }
 
-  fail(text) { this.status = 'off'; this.error = text; this.ws = null; this.changed(); }
+  // the connection goes, saying goodbye if it is up (bye: the room lets him go at once)
+  drop(bye = false) {
+    const ws = this.ws;
+    this.ws = null;
+    if (!ws) return;
+    if (bye && ws.readyState === 1) { try { ws.send(JSON.stringify({ t: 'bye' })); } catch (e) { /* gone anyway */ } }
+    try { ws.close(); } catch (e) { /* gone anyway */ }
+  }
 
-  // the room is gone: whoever is still here looks for the next one
+  fail(text) {
+    const g = this.game;
+    this.drop();
+    this.status = 'off'; this.error = text; this.lobby = null;
+    hideLoading();
+    // (the end of a match still on the screen goes, or it would cover the lobby once there is one again)
+    if (g.match && g.state !== 'menu') g.leaveNetMatch();
+    this.changed();
+  }
+
+  // The connection to this page's own server is gone. That one doesn't go away while the game runs (the app has it
+  // inside, start.bat keeps it running), so it is tried again a few times before the lobby says so.
   lost() {
     const g = this.game;
     this.ws = null;
     if (this.status === 'off') return;
     const wasMatch = this.status === 'match';
     this.teardownMatch();
-    // (it never got as far as a room: it won't get further by trying forever)
-    if (this.status === 'search' && ++this.tries >= 4) { this.tries = 0; return this.fail('Keine Verbindung zum Raum. Läuft das Spiel auf dem anderen PC noch, und lässt seine Firewall das Spiel durch?'); }
-    this.chat.push({ from: null, text: 'Verbindung zum Raum verloren, suche neu' });
+    this.lobby = null;
+    hideLoading();
+    if (++this.tries > 4) {
+      if (wasMatch) g.leaveNetMatch();
+      return this.fail(this.onThisPc ? 'Der Spielserver auf diesem PC antwortet nicht mehr. Starte das Spiel neu.' : 'Der PC, von dem diese Seite kommt, antwortet nicht mehr. Läuft das Spiel dort noch?');
+    }
     this.status = 'search'; this.changed();
     if (wasMatch) g.leaveNetMatch();
-    setTimeout(() => { if (this.status === 'search' && !this.ws) this.join(this.name); }, 600);
+    setTimeout(() => { if (this.status === 'search' && !this.ws) this.connect(); }, 400 * this.tries);
+  }
+
+  // the room is being looked for (again): whatever ran in the old one is over
+  waitForRoom(lost) {
+    const g = this.game, wasMatch = this.status === 'match';
+    this.teardownMatch();
+    this.lobby = null;
+    hideLoading(); // (it may have gone in the moment a match was being prepared)
+    this.searchNote = lost ? 'Die Verbindung zum Raum ist weg. Gleich geht es im nächsten weiter.' : null;
+    if (lost) this.chat.push({ from: null, text: 'Verbindung zum Raum verloren, suche neu' });
+    this.status = 'search'; this.changed();
+    if (wasMatch) g.leaveNetMatch();
   }
 
   leave() {
     this.status = 'off'; this.cfg = null;
-    const ws = this.ws; this.ws = null;
-    if (ws) { try { ws.send(JSON.stringify({ t: 'bye' })); ws.close(); } catch (e) { /* gone anyway */ } }
+    this.drop(true);
     this.teardownMatch();
     this.lobby = null; this.chat = [];
   }
@@ -110,12 +141,13 @@ export class Net {
   receive(m) {
     const g = this.game;
     switch (m.t) {
-      case 'welcome': this.you = m.you; this.tries = 0; this.chat = m.chat || []; this.status = 'lobby'; g.player.netId = m.you; this.changed(); this.measure(); this.startPing(); break;
+      // (a welcome while a match runs here: the room has changed under it, that match is over)
+      case 'welcome': if (this.status === 'match') this.waitForRoom(false); this.you = m.you; this.tries = 0; this.searchNote = null; this.chat = m.chat || []; this.lobby = null; this.status = 'lobby'; g.player.netId = m.you; this.changed(); this.measure(); this.startPing(); break;
+      case 'search': this.waitForRoom(!!m.lost); break;
       case 'pong': { const r = performance.now() - m.c; this.rtt = this.rtt ? this.rtt * 0.7 + r * 0.3 : r; break; }
       case 'refused': this.fail(m.why); break;
       case 'lobby': this.lobby = m; this.lobbyAt = performance.now(); if (this.status === 'search') this.status = 'lobby'; this.changed(); break;
       case 'chat': this.chat.push(m); if (this.chat.length > 200) this.chat.shift(); this.changed(); if (m.from && this.status === 'lobby') g.audio.play('uiClick', { vol: 0.25 }); break;
-      case 'move': this.moved = true; this.own = false; try { this.ws.close(); } catch (e) { /* gone */ } this.connect((m.sameHost && location.hostname === 'localhost' ? 'localhost' : m.ip) + ':' + m.port); break;
       case 'start': this.startMatch(m.cfg); break;
       case 'go':
         if (m.auth && m.auth !== this.you && this.isAuth) this.giveUpBots();
@@ -190,7 +222,7 @@ export class Net {
     g.menu.hide();
     g.netWait = true;
     setTimeout(() => {
-      if (this.status !== 'match') return;
+      if (this.status !== 'match') { L.classList.add('hidden'); return; } // (the room went in the meantime)
       g.startMatch({ ...cfg, net: true, bots: cfg.roster.filter((r) => r.bot).length });
       L.classList.add('hidden');
       for (const r of cfg.board || []) { const c = r.id === this.you ? g.player : this.byId.get(r.id); if (c) { c.kills = r.kills; c.deaths = r.deaths; c.score = r.points; if (g.match.gun && r.tier) g.match.setTier(c, r.tier); } }
@@ -517,5 +549,8 @@ function lastBoard(m) {
   const won = teams ? null : (m.board.find((r) => r.id === m.winner) || {}).name;
   return { title: 'Letztes Match: ' + name + (teams ? ' ' + m.team[0] + ' : ' + m.team[1] : won ? ', gewonnen von ' + won : ''), rows: m.board };
 }
+
+// the loading screen of a match that was being prepared
+function hideLoading() { const L = document.getElementById('loading'); if (L) L.classList.add('hidden'); }
 
 export function esc(s) { return String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])); }
